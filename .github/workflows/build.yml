@@ -20,7 +20,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -52,23 +52,34 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
           ls $ANDROID_HOME/ndk/${{ env.NDK_VERSION }}/build/cmake/android.toolchain.cmake
 
-      - name: Download MNN prebuilt (arm64-v8a)
+      - name: Build MNN from source (arm64-v8a)
         if: ${{ github.event.inputs.model != 'none' }}
         run: |
-          mkdir -p aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a
-          mkdir -p aimbuddy_ai_upgrade/third_party/mnn/include
           cd /tmp
-          # Try multiple MNN release URLs
-          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/${{ env.MNN_VERSION }}/MNN_Android_arm64_v8a_2.0.0.zip" || \
-          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/2.0.0/MNN_Android_arm64_v8a_2.0.0.zip" || \
-          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/1.4.0/MNN_Android_arm64_v8a_1.4.0.zip"
-          unzip -o mnn.zip -d mnn_extracted
-          find mnn_extracted -name "libMNN.so" -exec cp {} aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/ \;
-          find mnn_extracted -name "*.h" -path "*/include/*" -exec cp {} aimbuddy_ai_upgrade/third_party/mnn/include/ \; 2>/dev/null || true
-          # Also copy the whole include dir if it exists
-          find mnn_extracted -type d -name "include" -exec cp -r {}/* aimbuddy_ai_upgrade/third_party/mnn/include/ \; 2>/dev/null || true
-          ls -la aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/
-          ls -la aimbuddy_ai_upgrade/third_party/mnn/include/ | head -20
+          git clone --depth 1 https://github.com/alibaba/MNN.git mnn_src
+          cd mnn_src
+          mkdir -p build && cd build
+          cmake .. \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-30 \
+            -DANDROID_STL=c++_static \
+            -DMNN_BUILD_SHARED_LIBS=ON \
+            -DMNN_VULKAN=ON \
+            -DMNN_OPENCL=ON \
+            -DMNN_ARM82=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(nproc) MNN 2>&1
+          echo "=== MNN build output ==="
+          find . -name "libMNN.so" -exec ls -la {} \;
+          # Copy to third_party
+          mkdir -p /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a
+          mkdir -p /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/include
+          find . -name "libMNN.so" -exec cp {} /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/ \;
+          cp -r include/* /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/include/ 2>/dev/null || true
+          # Also copy MNN/ headers from source
+          cp -r /tmp/mnn_src/include/MNN /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/include/ 2>/dev/null || true
+          ls -la /home/runner/work/aimbuddy-ai/aimbuddy-ai/aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/
 
       - name: Compile native library with NDK
         if: ${{ github.event.inputs.model != 'none' }}
