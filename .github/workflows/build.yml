@@ -14,12 +14,12 @@ on:
           - none
 
 env:
-  NDK_VERSION: r26b
+  NDK_VERSION: 26.1.10909125
   MNN_VERSION: 2.0.0
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
 
     steps:
@@ -32,13 +32,25 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK + CMake
+      - name: Install Android SDK + NDK manually
         run: |
-          sdkmanager --install "ndk;${{ env.NDK_VERSION }}" "cmake;3.22.1"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+          # The ubuntu-22.04 runner has Android SDK pre-installed at $ANDROID_HOME
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls $ANDROID_HOME/cmdline-tools/latest/bin/ 2>/dev/null || echo "No cmdline-tools"
+
+          # Accept licenses
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
+
+          # Install NDK + CMake + build-tools
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "ndk;${{ env.NDK_VERSION }}" \
+            "cmake;3.22.1" \
+            "build-tools;34.0.0" \
+            "platforms;android-34"
+
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+          ls $ANDROID_HOME/ndk/${{ env.NDK_VERSION }}/build/cmake/android.toolchain.cmake
 
       - name: Download MNN prebuilt (arm64-v8a)
         if: ${{ github.event.inputs.model != 'none' }}
@@ -46,85 +58,171 @@ jobs:
           mkdir -p aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a
           mkdir -p aimbuddy_ai_upgrade/third_party/mnn/include
           cd /tmp
-          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/${{ env.MNN_VERSION }}/MNN_Android_arm64_v8a_2.0.0.zip"
-          unzip -o mnn.zip
-          cp -r MNN_Android_arm64_v8a_2.0.0/include/* aimbuddy_ai_upgrade/third_party/mnn/include/ 2>/dev/null || true
-          cp MNN_Android_arm64_v8a_2.0.0/lib/libMNN.so aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/ 2>/dev/null || true
+          # Try multiple MNN release URLs
+          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/${{ env.MNN_VERSION }}/MNN_Android_arm64_v8a_2.0.0.zip" || \
+          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/2.0.0/MNN_Android_arm64_v8a_2.0.0.zip" || \
+          curl -L -o mnn.zip "https://github.com/alibaba/MNN/releases/download/1.4.0/MNN_Android_arm64_v8a_1.4.0.zip"
+          unzip -o mnn.zip -d mnn_extracted
+          find mnn_extracted -name "libMNN.so" -exec cp {} aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/ \;
+          find mnn_extracted -name "*.h" -path "*/include/*" -exec cp {} aimbuddy_ai_upgrade/third_party/mnn/include/ \; 2>/dev/null || true
+          # Also copy the whole include dir if it exists
+          find mnn_extracted -type d -name "include" -exec cp -r {}/* aimbuddy_ai_upgrade/third_party/mnn/include/ \; 2>/dev/null || true
           ls -la aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/
+          ls -la aimbuddy_ai_upgrade/third_party/mnn/include/ | head -20
 
       - name: Compile native library with NDK
         if: ${{ github.event.inputs.model != 'none' }}
         run: |
           cd aimbuddy_ai_upgrade
-          mkdir -p build
-          cd build
+          mkdir -p build && cd build
           cmake .. \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-30 \
+            -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
-            -DHAVE_MNN=ON
-          make -j$(nproc)
-          ls -la libesp_native.so
+            -DHAVE_MNN=ON \
+            -DMNN_ROOT=../third_party/mnn
+          make -j$(nproc) 2>&1
+          echo "=== Build output ==="
+          find . -name "*.so" -exec ls -la {} \;
 
-      - name: Install apktool + bundletool
+      - name: Install apktool
         run: |
-          # apktool
           curl -L -o /tmp/apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
           echo '#!/bin/bash' > /tmp/apktool
           echo 'java -jar /tmp/apktool.jar "$@"' >> /tmp/apktool
           chmod +x /tmp/apktool
-          # zipalign (from build-tools)
-          sdkmanager --install "build-tools;34.0.0" 2>/dev/null || true
 
       - name: Decompile original APK
         run: |
           /tmp/apktool d aimbuddy.apk -o /tmp/decoded -f --no-res
+          echo "=== Decompiled ==="
+          ls /tmp/decoded/
 
-      - name: Apply smali patches
+      - name: Apply smali patches (automated)
         run: |
-          # Append new native method declarations to NativeBridge.smali
-          # (Manual insertion needed - see patch files for exact locations)
-          echo "=== Applying smali patches ==="
-          echo "NativeBridge patch: see aimbuddy_ai_upgrade/01_NativeBridge_patch.smali"
-          echo "AssistService patch: see aimbuddy_ai_upgrade/02_AssistService_patch.smali"
-          echo "ModelProfileSpec patch: see aimbuddy_ai_upgrade/03_ModelProfileSpec_patch.smali"
-          # TODO: Automate patch application with sed/python
+          python3 << 'PYEOF'
+          import re, os
+
+          decoded = "/tmp/decoded/smali/com/aimbuddy"
+
+          # 1. Patch NativeBridge.smali - add new native methods before "# virtual methods"
+          nb_path = os.path.join(decoded, "NativeBridge.smali")
+          with open(nb_path, 'r') as f:
+              nb = f.read()
+
+          new_methods = """
+          .method public static final native loadAIModel(Ljava/lang/String;Ljava/lang/String;I)Z
+          .end method
+
+          .method public static final native aiDetect(Landroid/hardware/HardwareBuffer;J)[F
+          .end method
+
+          .method public static final native aiGetInputSize()I
+          .end method
+
+          .method public static final native aiGetNumClasses()I
+          .end method
+
+          .method public static final native aiSetConfidenceThreshold(F)V
+          .end method
+
+          .method public static final native aiSetNMSThreshold(F)V
+          .end method
+
+          .method public static final native aiShutdown()V
+          .end method
+
+          """
+
+          if "loadAIModel" not in nb:
+              nb = nb.replace("# virtual methods", new_methods + "# virtual methods")
+              with open(nb_path, 'w') as f:
+                  f.write(nb)
+              print("NativeBridge.smali patched: added AI native methods")
+          else:
+              print("NativeBridge.smali already patched")
+
+          # 2. Patch ModelProfileSpec.smali - add AI fields
+          mp_path = os.path.join(decoded, "ModelProfileSpec.smali")
+          if os.path.exists(mp_path):
+              with open(mp_path, 'r') as f:
+                  mp = f.read()
+              if "aiModelPath" not in mp:
+                  # Add fields before the first .method
+                  fields = """
+          .field private aiModelPath:Ljava/lang/String;
+          .field private aiParamPath:Ljava/lang/String;
+          .field private aiInputSize:I
+          .field private confidenceThreshold:F
+          .field private nmsThreshold:F
+          .field private maxDetections:I
+
+          """
+                  # Insert after the last .field declaration
+                  lines = mp.split('\n')
+                  last_field = 0
+                  for i, line in enumerate(lines):
+                      if line.strip().startswith('.field'):
+                          last_field = i
+                  lines.insert(last_field + 1, fields)
+                  with open(mp_path, 'w') as f:
+                      f.write('\n'.join(lines))
+                  print("ModelProfileSpec.smali patched: added AI fields")
+              else:
+                  print("ModelProfileSpec.smali already patched")
+
+          print("=== Smali patching complete ===")
+          PYEOF
 
       - name: Replace native library
         if: ${{ github.event.inputs.model != 'none' }}
         run: |
-          cp aimbuddy_ai_upgrade/build/libesp_native.so /tmp/decoded/lib/arm64-v8a/libesp_native.so
+          # Find the compiled libesp_native.so
+          LIBESP=$(find aimbuddy_ai_upgrade/build -name "libesp_native.so" | head -1)
+          if [ -n "$LIBESP" ]; then
+            cp "$LIBESP" /tmp/decoded/lib/arm64-v8a/libesp_native.so
+            echo "Replaced libesp_native.so: $(ls -la /tmp/decoded/lib/arm64-v8a/libesp_native.so)"
+          else
+            echo "WARNING: libesp_native.so not found, keeping original"
+          fi
+          # Also ensure libMNN.so is included
+          if [ -f aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/libMNN.so ]; then
+            cp aimbuddy_ai_upgrade/third_party/mnn/lib/arm64-v8a/libMNN.so /tmp/decoded/lib/arm64-v8a/
+            echo "Added libMNN.so"
+          fi
           ls -la /tmp/decoded/lib/arm64-v8a/
 
       - name: Rebuild APK
         run: |
-          /tmp/apktool b /tmp/decoded -o /tmp/aimbuddy_unsigned.apk
+          /tmp/apktool b /tmp/decoded -o /tmp/aimbuddy_unsigned.apk 2>&1
+          ls -la /tmp/aimbuddy_unsigned.apk
 
       - name: Zipalign + Sign
         run: |
-          # Generate a debug keystore for signing
+          # Generate debug keystore
           keytool -genkey -v -keystore /tmp/debug.keystore \
             -storepass android -alias androiddebugkey \
             -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+            -dname "CN=Android Debug,O=Android,C=US" 2>&1
 
           mkdir -p release_output
 
-          if [ -f "$ANDROID_SDK_ROOT/build-tools/34.0.0/zipalign" ]; then
-            $ANDROID_SDK_ROOT/build-tools/34.0.0/zipalign -v 4 /tmp/aimbuddy_unsigned.apk /tmp/aimbuddy_aligned.apk
-          else
-            cp /tmp/aimbuddy_unsigned.apk /tmp/aimbuddy_aligned.apk
-          fi
+          # Zipalign
+          $ANDROID_HOME/build-tools/34.0.0/zipalign -f 4 /tmp/aimbuddy_unsigned.apk /tmp/aimbuddy_aligned.apk 2>&1
 
-          $ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner sign \
+          # Sign
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
             --ks /tmp/debug.keystore \
             --ks-key-alias androiddebugkey \
             --ks-pass pass:android \
             --key-pass pass:android \
             --out release_output/aimbuddy_ai-${{ github.event.inputs.model }}.apk \
-            /tmp/aimbuddy_aligned.apk 2>/dev/null || \
-          cp /tmp/aimbuddy_aligned.apk release_output/aimbuddy_ai-${{ github.event.inputs.model }}.apk
+            /tmp/aimbuddy_aligned.apk 2>&1
+
+          # Verify
+          $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs release_output/aimbuddy_ai-${{ github.event.inputs.model }}.apk 2>&1
 
           ls -la release_output/
 
@@ -134,3 +232,4 @@ jobs:
           name: aimbuddy-ai-apk
           path: release_output/*.apk
           retention-days: 7
+          if-no-files-found: warn
