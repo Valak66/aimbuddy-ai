@@ -70,7 +70,6 @@ endif()
 set(ESP_NATIVE_SOURCES
     src/main/cpp/NativeBridge.cpp
     src/main/cpp/AIDetector.cpp
-    src/main/cpp/AIDetector_MNN.cpp
     src/main/cpp/FrameProcessor.cpp
     src/main/cpp/TouchBackend.cpp
     src/main/cpp/SettingsManager.cpp
